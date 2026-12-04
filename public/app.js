@@ -364,28 +364,49 @@ function stageLive(call) {
       <span class="heard" id="heard"></span>
       <button class="ghost small" id="mic" title="Fallback: sends audio to your browser vendor">Browser mic instead</button>
     </div>
-    <div id="now" class="now empty"></div>
-    <div class="liveboard">
-      <div><h2>Agenda <span class="m" id="qprog"></span></h2><div id="qs"></div></div>
-      <div><h2>Captured</h2><div id="cap"></div>
-        <p class="m" id="capempty">Names, numbers, dates and promises land here as they're said.</p></div>
+    <div class="livegrid">
+      <div class="livemain">
+        <div id="now" class="now empty"></div>
+        <div class="liveboard">
+          <div><h2>Agenda <span class="m" id="qprog"></span></h2><div id="qs"></div></div>
+          <div><h2>Captured</h2><div id="cap"></div>
+            <p class="m" id="capempty">Names, numbers, dates and promises land here as they're said.</p></div>
+        </div>
+      </div>
+      <aside class="side">
+        <h2>Sidebar <span class="m">· private, not on the call</span></h2>
+        <div id="thread"><p class="m" id="threadempty">Sotto thinks out loud here. Add context any time — type below, or press Aside and talk.</p></div>
+        <div id="asidebar" class="asidebar" hidden>🎙 Aside on — you're muted on the call? What you say now goes only to Sotto.</div>
+        <div class="compose">
+          <textarea id="note" rows="2" placeholder="Note to Sotto — context, a correction, “add topic: …” (Enter sends · / to focus)"></textarea>
+          <div class="row" style="justify-content:space-between">
+            <button class="ghost" id="aside" title="Mute yourself on the call first">🎙 Aside</button>
+            <span class="m small" id="thinkingind"></span>
+            <button id="send">Send</button>
+          </div>
+        </div>
+      </aside>
     </div>
     <div id="err"></div>
   </div>`;
 
   // Agenda as a checklist. Must-asks first; state comes from the live model (or a
-  // shift-click from you): ○ open · ◐ partial · ⚠ dodged · ✓ answered.
-  const ICON = { answered: "✓", partial: "◐", dodged: "⚠" };
+  // shift-click from you): ○ open · ◐ partial · … in progress · ⏸ parked · ✓ settled.
+  // Topics that come up beyond the plan are added live, tagged "new".
+  const ICON = { answered: "✓", partial: "◐", pending: "…", dodged: "…", deferred: "⏸" };
+  const LABEL = { partial: "partly settled", pending: "in progress", dodged: "in progress", deferred: "parked" };
   const paintQs = () => {
     const done = qs.filter((q) => status[q.id]?.status === "answered").length;
     $("#qprog").textContent = `· ${done} of ${qs.length}`;
     $("#qs").innerHTML = qs.map((q) => {
       const st = status[q.id];
-      return `<div class="q ${st?.status ?? ""}" data-id="${esc(q.id)}">
-        <div class="qs"><span class="qi">${ICON[st?.status] ?? "○"}</span>${esc(q.short)}${q.mustAsk ? ' <span class="must">must</span>' : ""}</div>
-        ${st && st.status !== "answered" ? `<div class="qq">“${esc(st.quote)}”</div>` : ""}
-        <div class="qd"><p><b>Ask:</b> ${esc(q.ask)}</p><p><b>Answered when:</b> ${esc(q.answeredWhen)}</p>
-        <p><b>Follow up:</b> ${esc(q.followUp)}</p></div>
+      const s = st?.status === "dodged" ? "pending" : st?.status;
+      return `<div class="q ${s ?? ""}${q.added ? " added" : ""}" data-id="${esc(q.id)}">
+        <div class="qs"><span class="qi">${ICON[s] ?? "○"}</span>${esc(q.short)}${q.mustAsk ? ' <span class="must">must</span>' : ""}${q.added ? ' <span class="newtag">new</span>' : ""}</div>
+        ${st && s !== "answered" && st.quote ? `<div class="qq">${LABEL[s] ? `${LABEL[s]} · ` : ""}“${esc(st.quote)}”</div>` : ""}
+        <div class="qd">${q.added
+          ? `<p>${esc(q.ask)}</p>`
+          : `<p><b>Ask:</b> ${esc(q.ask)}</p><p><b>Settled when:</b> ${esc(q.answeredWhen)}</p><p><b>Follow up:</b> ${esc(q.followUp)}</p>`}</div>
       </div>`;
     }).join("");
     $("#qs").querySelectorAll(".q").forEach((el) => {
@@ -401,7 +422,7 @@ function stageLive(call) {
   paintQs();
 
   // The one thing on screen. Empty is the normal state.
-  const KIND = { say: "Say", ask: "Ask", caught: "Caught" };
+  const KIND = { say: "Say", ask: "Ask", reconcile: "Reconcile", caught: "Reconcile" };
   const paintNow = (n) => {
     const el = $("#now");
     if (!n) {
@@ -417,7 +438,12 @@ function stageLive(call) {
     el.querySelector(".nowx").onclick = dismiss;
   };
   const dismiss = () => { paintNow(null); post(`/api/calls/${call.id}/now/dismiss`); };
-  onkeydown = (e) => { if (e.key === "Escape" && $("#now") && !$("#now").classList.contains("empty")) dismiss(); };
+  onkeydown = (e) => {
+    const typing = document.activeElement?.tagName === "TEXTAREA";
+    if (e.key === "Escape" && typing) return document.activeElement.blur();
+    if (e.key === "/" && !typing) { e.preventDefault(); return $("#note").focus(); }
+    if (e.key === "Escape" && $("#now") && !$("#now").classList.contains("empty")) dismiss();
+  };
   paintNow(call.now);
 
   const addCaptured = (c) => {
@@ -426,6 +452,41 @@ function stageLive(call) {
       `<div class="capi" title="${esc(c.quote)}"><span class="capl">${esc(c.label)}</span><span class="capv">${esc(c.value)}</span></div>`);
   };
   (call.captured ?? []).forEach(addCaptured);
+
+  // The sidebar: Sotto thinking out loud, and the user's private notes back.
+  const addSide = (s) => {
+    $("#threadempty")?.remove();
+    const who = s.who === "you" ? (s.kind === "voice" ? "You (aside)" : "You") : "Sotto";
+    $("#thread").insertAdjacentHTML("beforeend",
+      `<div class="msg ${s.who === "you" ? "me" : "them"}"><div class="mw">${who}</div><div class="mt">${esc(s.text)}</div></div>`);
+    $("#thread").scrollTop = $("#thread").scrollHeight;
+    if (s.who === "you") $("#thinkingind").textContent = "Sotto is thinking…";
+    else $("#thinkingind").textContent = "";
+  };
+  (call.sidebar ?? []).forEach(addSide);
+  const sendNote = async () => {
+    const text = $("#note").value.trim();
+    if (!text) return;
+    $("#note").value = "";
+    try { await post(`/api/calls/${call.id}/sidebar`, { text }); }
+    catch (e) { $("#note").value = text; $("#err").innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+  };
+  $("#send").onclick = sendNote;
+  $("#note").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendNote(); } };
+  let aside = false;
+  const paintAside = (on) => {
+    aside = on;
+    $("#aside").className = on ? "danger" : "ghost";
+    $("#aside").textContent = on ? "■ End aside" : "🎙 Aside";
+    $("#asidebar").hidden = !on;
+  };
+  $("#aside").onclick = async () => {
+    if (!aside && !listening) {
+      $("#err").innerHTML = `<div class="note warn">Aside uses the local microphone — press Start listening first (or just type your note).</div>`;
+      return;
+    }
+    paintAside((await post(`/api/calls/${call.id}/aside`, { on: !aside })).on);
+  };
 
   // The local ear — the server runs listen.mjs; audio stays on this machine.
   let listening = false;
@@ -474,6 +535,9 @@ function stageLive(call) {
     if (m.type === "now") paintNow(m.now);
     if (m.type === "question") { status[m.id] = { status: m.status, quote: m.quote }; paintQs(); }
     if (m.type === "captured") addCaptured(m.item);
+    if (m.type === "sidebar") addSide(m.item);
+    if (m.type === "aside") paintAside(m.on);
+    if (m.type === "agendaAdd") { if (!qs.some((q) => q.id === m.q.id)) qs.push(m.q); status[m.q.id] = m.status; paintQs(); }
     if (m.type === "error") $("#err").innerHTML = `<div class="err">${esc(m.message)}</div>`;
   };
 

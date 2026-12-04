@@ -278,11 +278,54 @@ app.post("/api/calls/:id/listen", (req, r) => {
   }
 });
 
+/* --------------------------------------------------------------- sidebar */
+
+// A private channel from the user to Sotto while the call carries on: typed notes, or
+// speech during an "aside" (the user mutes themselves on the call and talks to Sotto;
+// the same local ear hears it, but it goes here instead of into the transcript).
+const ASIDE_GRACE_MS = 4000; // whisper delivers a chunk a few seconds after it was said
+
+function addNote(id, call, text, kind) {
+  call.sidebar ??= [];
+  const item = { who: "you", kind, text: text.slice(0, 4000), at: Date.now() };
+  call.sidebar.push(item);
+  store.save(call);
+  emit(id, { type: "sidebar", item });
+  void maybeAnalyze(id, true);
+  return item;
+}
+
+app.post("/api/calls/:id/sidebar", (req, r) => {
+  const call = store.load(req.params.id);
+  if (!call) return r.status(404).json({ error: "no such call" });
+  const text = String(req.body?.text ?? "").trim();
+  if (!text) return r.status(400).json({ error: "empty" });
+  r.json({ ok: true, item: addNote(call.id, call, text, "note") });
+});
+
+app.post("/api/calls/:id/aside", (req, r) => {
+  if (!store.load(req.params.id)) return r.status(404).json({ error: "no such call" });
+  const s = sessionOf(req.params.id);
+  s.aside = !!req.body?.on;
+  if (!s.aside) s.asideEndedAt = Date.now();
+  emit(req.params.id, { type: "aside", on: s.aside });
+  r.json({ on: s.aside });
+});
+
+const inAside = (id) => {
+  const s = sessionOf(id);
+  return s.aside || (s.asideEndedAt && Date.now() - s.asideEndedAt < ASIDE_GRACE_MS);
+};
+
 app.post("/api/calls/:id/line", (req, r) => {
   const call = store.load(req.params.id);
   if (!call) return r.status(404).json({ error: "no such call" });
   const text = String(req.body?.text ?? "").trim().slice(0, 5000);
   if (!text) return r.json({ ok: true });
+  if (inAside(call.id)) {
+    addNote(call.id, call, text, "voice");
+    return r.json({ ok: true, aside: true });
+  }
   call.lines.push({ speaker: String(req.body?.speaker ?? "room").slice(0, 40), text, at: Date.now() });
   if (call.stage === "agenda") call.stage = "live";
   store.save(call);
@@ -397,6 +440,35 @@ function applyLive(id, call, result) {
 
   for (const n of result.forDebrief ?? []) call.notes.push({ ...n, at: Date.now() });
 
+  // The agenda follows the conversation: topics that actually came up get added.
+  if (call.agenda) {
+    const qs = (call.agenda.questions ??= []);
+    for (const t of result.newTopics ?? []) {
+      if (!t.short?.trim() || isRepeat(qs.map((q) => ({ line: q.short })), t.short)) continue;
+      const q = {
+        id: `n${qs.filter((x) => x.added).length + 1}`,
+        topic: t.short, short: t.short, ask: t.summary, why: "Came up on the call",
+        answeredWhen: "", followUp: "", mustAsk: false, added: true,
+      };
+      qs.push(q);
+      call.questionStatus[q.id] = { status: t.status, quote: t.quote };
+      emit(id, { type: "agendaAdd", q, status: call.questionStatus[q.id] });
+    }
+  }
+
+  // The conversational channel. A reply to their note always shows; otherwise one
+  // thought at a time, so the sidebar reads like a colleague, not a ticker.
+  if (result.thinking?.trim()) {
+    call.sidebar ??= [];
+    const lastThought = [...call.sidebar].reverse().find((s) => s.who === "sotto");
+    const replying = !!result._replying;
+    if (replying || !lastThought || Date.now() - lastThought.at > THOUGHT_GAP_MS) {
+      const item = { who: "sotto", kind: "thought", text: result.thinking.trim(), at: Date.now() };
+      call.sidebar.push(item);
+      emit(id, { type: "sidebar", item });
+    } else call.notes.push({ note: result.thinking, quote: "", at: Date.now() });
+  }
+
   if (result.clearNow && call.now) {
     call.now = null;
     emit(id, { type: "now", now: null });
@@ -407,7 +479,7 @@ function applyLive(id, call, result) {
     const answered = cand.questionId && call.questionStatus[cand.questionId]?.status === "answered";
     const stale = !call.now || Date.now() - call.now.at > NOW_MIN_MS;
     // A claim contradicting their own record outranks a suggestion at the same priority.
-    const rank = (n) => n.priority * 2 + (n.kind === "caught" ? 1 : 0);
+    const rank = (n) => n.priority * 2 + (n.kind === "reconcile" ? 1 : 0);
     const stronger = call.now && rank(cand) > rank(call.now);
     if (answered || isRepeat(call.nowHistory, cand.line)) {
       call.notes.push({ note: cand.line, quote: cand.evidence, at: Date.now() });
@@ -428,6 +500,7 @@ function applyLive(id, call, result) {
 
 const MIN_GAP_MS = 9000;
 const MIN_NEW_WORDS = 25;
+const THOUGHT_GAP_MS = 45_000;
 
 async function maybeAnalyze(id, force = false) {
   const s = sessionOf(id);
@@ -440,19 +513,26 @@ async function maybeAnalyze(id, force = false) {
 
   const fresh = call.lines.slice(call.consumed);
   const words = fresh.reduce((n, l) => n + l.text.split(/\s+/).length, 0);
-  if (!fresh.length) return;
-  if (!force && (words < MIN_NEW_WORDS || Date.now() - s.lastAt < MIN_GAP_MS)) return;
+  // Notes from the user are answered right away, call speech or not.
+  const newNotes = (call.sidebar ?? []).filter((n) => n.who === "you" && n.at > (call.notesSeenAt ?? 0));
+  if (!fresh.length && !newNotes.length) return;
+  if (!force && !newNotes.length && (words < MIN_NEW_WORDS || Date.now() - s.lastAt < MIN_GAP_MS)) return;
 
   s.analyzing = true;
   const upTo = call.lines.length;
+  const notesUpTo = newNotes.length ? newNotes[newNotes.length - 1].at : call.notesSeenAt ?? 0;
   try {
     // A little prior context, so a mid-sentence boundary doesn't lose the question.
     const from = Math.max(0, call.consumed - 4);
-    const transcript = call.lines.slice(from).map((l) => `${(l.speaker || "room").toUpperCase()}: ${l.text}`).join("\n");
-    const result = await analyze({ apiKey, call, transcript });
+    const transcript = fresh.length
+      ? call.lines.slice(from).map((l) => `${(l.speaker || "room").toUpperCase()}: ${l.text}`).join("\n")
+      : "";
+    const result = await analyze({ apiKey, call, transcript, newNotes });
+    result._replying = newNotes.length > 0;
 
     const fresh2 = store.load(id); // re-read: lines may have arrived during the call
     fresh2.consumed = upTo;
+    fresh2.notesSeenAt = Math.max(fresh2.notesSeenAt ?? 0, notesUpTo);
 
     applyLive(id, fresh2, result);
     store.save(fresh2);

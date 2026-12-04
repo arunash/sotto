@@ -200,3 +200,30 @@ button:focus-visible{outline:2px solid var(--accent); outline-offset:2px;}
 details.more{margin:22px 0;} details.more > summary{cursor:pointer; color:var(--muted); font-size:14px; font-weight:600;}
 .before summary{cursor:pointer; list-style:none;} .before summary::-webkit-details-marker{display:none;}
 .before details .m{display:block; margin:4px 0 2px; line-height:1.45;}
+
+/* Live: main board + private sidebar (2026-12-04) */
+.livegrid{display:grid; grid-template-columns:minmax(0,1fr) 340px; gap:18px; align-items:start;}
+.livemain{min-width:0;}
+.side{border:1px solid var(--rule); border-radius:8px; background:var(--raised); display:flex; flex-direction:column;
+  height:calc(100vh - 150px); min-height:460px; position:sticky; top:12px;}
+.side h2{margin:12px 14px 6px;}
+#thread{flex:1; overflow-y:auto; padding:4px 14px 10px;}
+.msg{margin:8px 0; max-width:92%;}
+.msg .mw{font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--faint); margin-bottom:2px;}
+.msg .mt{font-size:14px; line-height:1.45; padding:8px 10px; border-radius:8px; white-space:pre-wrap;}
+.msg.them .mt{background:var(--accent-soft); color:var(--ink);}
+.msg.me{margin-left:auto;} .msg.me .mw{text-align:right;}
+.msg.me .mt{background:var(--sunk); color:var(--ink-2);}
+.compose{border-top:1px solid var(--rule); padding:10px 12px; display:flex; flex-direction:column; gap:8px;}
+.compose textarea{resize:vertical; font:inherit; font-size:14px;}
+.asidebar{margin:0 12px 8px; padding:8px 10px; border-radius:6px; background:var(--caution-soft); color:var(--caution); font-size:13px; font-weight:600;}
+.small{font-size:12px;}
+.now.reconcile{border-left-color:var(--caution); background:var(--caution-soft);}
+.now.reconcile .nowk{color:var(--caution);}
+.q.pending{border-left-color:var(--accent);} .q.pending .qi{color:var(--accent);}
+.q.deferred{opacity:.6; border-left-color:var(--rule-2);}
+.q.added{border-style:dashed;}
+.newtag{font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:.08em; color:var(--accent); border:1px solid var(--accent); border-radius:3px; padding:0 4px; margin-left:4px;}
+.livegrid .liveboard{height:calc(100vh - 330px);}
+@media (max-width:1000px){ .livegrid{grid-template-columns:1fr;} .side{position:static; height:420px;} }
+.wrap.wide{max-width:1320px;}
